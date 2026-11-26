@@ -9,24 +9,26 @@ InputConnection, the system clipboard, window insets and Back. gpui, gpui_platfo
 gpui_wgpu learn the android target.
 ---
  crates/gpui/src/gpui.rs                       |  14 +-
+ crates/gpui/src/taffy.rs                      |  81 ++
  crates/gpui_android/Cargo.toml                |  34 +
  crates/gpui_android/LICENSE-APACHE            |   1 +
- crates/gpui_android/examples/android_input.rs | 776 +++++++++++++++++
- crates/gpui_android/src/dispatcher.rs         | 193 +++++
+ crates/gpui_android/examples/android_input.rs | 776 ++++++++++++++++
+ crates/gpui_android/src/dispatcher.rs         | 193 ++++
  crates/gpui_android/src/display.rs            |  41 +
- crates/gpui_android/src/gpui_android.rs       |  61 ++
- crates/gpui_android/src/ime.rs                | 199 +++++
- crates/gpui_android/src/input.rs              | 502 +++++++++++
- crates/gpui_android/src/insets.rs             |  82 ++
+ crates/gpui_android/src/gpui_android.rs       |  62 ++
+ crates/gpui_android/src/ime.rs                | 217 +++++
+ crates/gpui_android/src/input.rs              | 512 +++++++++++
+ crates/gpui_android/src/insets.rs             | 128 +++
  crates/gpui_android/src/logging.rs            |  22 +
- crates/gpui_android/src/platform.rs           | 819 ++++++++++++++++++
+ crates/gpui_android/src/platform.rs           | 860 ++++++++++++++++++
+ crates/gpui_android/src/pointer.rs            | 175 ++++
  crates/gpui_android/src/route.rs              |  66 ++
- crates/gpui_android/src/window.rs             | 598 +++++++++++++
+ crates/gpui_android/src/window.rs             | 602 ++++++++++++
  crates/gpui_platform/Cargo.toml               |   3 +
  crates/gpui_platform/src/gpui_platform.rs     |   8 +
  crates/gpui_wgpu/src/wgpu_context.rs          |  40 +-
  crates/gpui_wgpu/src/wgpu_renderer.rs         | 107 ++-
- 18 files changed, 3541 insertions(+), 25 deletions(-)
+ 20 files changed, 3917 insertions(+), 25 deletions(-)
  create mode 100644 crates/gpui_android/Cargo.toml
  create mode 120000 crates/gpui_android/LICENSE-APACHE
  create mode 100644 crates/gpui_android/examples/android_input.rs
@@ -38,6 +40,7 @@ gpui_wgpu learn the android target.
  create mode 100644 crates/gpui_android/src/insets.rs
  create mode 100644 crates/gpui_android/src/logging.rs
  create mode 100644 crates/gpui_android/src/platform.rs
+ create mode 100644 crates/gpui_android/src/pointer.rs
  create mode 100644 crates/gpui_android/src/route.rs
  create mode 100644 crates/gpui_android/src/window.rs
 
@@ -73,6 +76,95 @@ index dbb57f4..4a8c730 100644
  pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
  pub use refineable::*;
  pub use scene::*;
+diff --git a/crates/gpui/src/taffy.rs b/crates/gpui/src/taffy.rs
+index 094b655..f684732 100644
+--- a/crates/gpui/src/taffy.rs
++++ b/crates/gpui/src/taffy.rs
+@@ -628,3 +628,84 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod og_fractional_scale_tests {
++    //! og-os 2643 (PO 2642: Zed menu rows outside the menu on the Pixel at 390 dpi, the desk at 150 dpi): the layout
++    //! engine lays out in device pixels with rounding on and hands bounds back divided by the scale. At the PO phone's
++    //! fractional scales every row of a menu-like column must end inside the column, as at integer scales.
++    use super::{TaffyLayoutEngine, max_content};
++    use crate::{DefiniteLength, Display, Edges, FlexDirection, Length, Pixels, Style, px};
++
++    fn row(height: f32) -> Style {
++        let mut s = Style::default();
++        s.size.height = Length::Definite(DefiniteLength::Absolute(px(height).into()));
++        s
++    }
++
++    /// A ContextMenu-like column: padding on all sides, `rows` children of `height`, a separator row of 1 px every 3 rows.
++    fn column_fits(scale: f32, rows: usize, height: f32, max_height: Option<f32>) -> Result<(), String> {
++        let mut engine = TaffyLayoutEngine::new();
++        let rem = px(16.);
++        let mut ids = Vec::new();
++        for i in 0..rows {
++            ids.push(engine.request_layout(row(height), rem, scale, &[]));
++            if i % 3 == 2 {
++                ids.push(engine.request_layout(row(1.), rem, scale, &[]));
++            }
++        }
++        let mut col = Style::default();
++        col.display = Display::Flex;
++        col.flex_direction = FlexDirection::Column;
++        col.padding = Edges::all(DefiniteLength::Absolute(px(4.).into()));
++        if let Some(m) = max_height {
++            col.max_size.height = Length::Definite(DefiniteLength::Absolute(px(m).into()));
++        }
++        let root = engine.request_layout(col, rem, scale, &ids);
++        engine
++            .taffy
++            .compute_layout(root.into(), taffy::geometry::Size { width: max_content(), height: max_content() })
++            .map_err(|e| format!("{e:?}"))?;
++        let frame = engine.layout_bounds(root, scale);
++        let bottom: Pixels = frame.origin.y + frame.size.height;
++        let mut last = frame.origin.y;
++        for id in &ids {
++            let b = engine.layout_bounds(*id, scale);
++            if b.origin.y + Pixels(0.01) < last {
++                return Err(format!("scale {scale}: rows overlap at {:?}", b.origin.y));
++            }
++            last = b.origin.y + b.size.height;
++            if max_height.is_none() && last > bottom - px(4.) + Pixels(1. / scale) {
++                return Err(format!("scale {scale}: a row ends at {last:?}, past the frame's content bottom {:?}", bottom - px(4.)));
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn a_menu_column_holds_all_its_rows_at_the_po_phones_fractional_scales() {
++        // The PO phone 390/160 and its monitor 150/160, beside the integer scales already shipped.
++        for scale in [1.0, 2.0, 3.0, 390. / 160., 150. / 160., 420. / 160.] {
++            for (rows, height) in [(6, 28.), (12, 22.), (40, 26.5)] {
++                column_fits(scale, rows, height, None).unwrap();
++            }
++        }
++    }
++
++    #[test]
++    fn a_capped_column_stays_within_its_cap_at_fractional_scales() {
++        for scale in [390. / 160., 150. / 160.] {
++            let mut engine = TaffyLayoutEngine::new();
++            let rem = px(16.);
++            let ids: Vec<_> = (0..40).map(|_| engine.request_layout(row(28.), rem, scale, &[])).collect();
++            let mut col = Style::default();
++            col.display = Display::Flex;
++            col.flex_direction = FlexDirection::Column;
++            col.max_size.height = Length::Definite(DefiniteLength::Absolute(px(300.).into()));
++            let root = engine.request_layout(col, rem, scale, &ids);
++            engine.taffy.compute_layout(root.into(), taffy::geometry::Size { width: max_content(), height: max_content() }).unwrap();
++            let frame = engine.layout_bounds(root, scale);
++            assert!(frame.size.height <= px(300.) + Pixels(1. / scale), "scale {scale}: {:?}", frame.size.height);
++        }
++    }
++}
 diff --git a/crates/gpui_android/Cargo.toml b/crates/gpui_android/Cargo.toml
 new file mode 100644
 index 0000000..1bcfcf2
@@ -1151,10 +1243,10 @@ index 0000000..57b4177
 +}
 diff --git a/crates/gpui_android/src/gpui_android.rs b/crates/gpui_android/src/gpui_android.rs
 new file mode 100644
-index 0000000..8ff9979
+index 0000000..808532f
 --- /dev/null
 +++ b/crates/gpui_android/src/gpui_android.rs
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +//! GPUI on Android. Everything but the inset arithmetic (host-tested) is Android-only.
 +
 +#[cfg(target_os = "android")]
@@ -1170,6 +1262,7 @@ index 0000000..8ff9979
 +mod logging;
 +#[cfg(target_os = "android")]
 +mod platform;
++mod pointer;
 +mod route;
 +#[cfg(target_os = "android")]
 +mod window;
@@ -1218,10 +1311,10 @@ index 0000000..8ff9979
 +}
 diff --git a/crates/gpui_android/src/ime.rs b/crates/gpui_android/src/ime.rs
 new file mode 100644
-index 0000000..30b21dd
+index 0000000..a03bf8b
 --- /dev/null
 +++ b/crates/gpui_android/src/ime.rs
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,217 @@
 +//! Bridge to ai.outgate.zed.ZedActivity: soft-keyboard text from its InputConnection and the system clipboard.
 +//! Java calls the native methods on its UI thread; events are queued here and applied on the android_main thread.
 +
@@ -1372,6 +1465,9 @@ index 0000000..30b21dd
 +        fn read_clipboard() -> JString,
 +        fn write_clipboard(text: JString),
 +        fn release_external(path: JString),
++        fn set_pointer_type(t: i32),
++        fn save_as_unavailable(),
++        fn window_density() -> f32,
 +    }
 +}
 +
@@ -1406,6 +1502,21 @@ index 0000000..30b21dd
 +    .flatten()
 +}
 +
++/// Review R7 (2643): the window's density now (ZedActivity.windowDensity: WindowMetrics), None when unknown.
++pub(crate) fn window_density() -> Option<f32> {
++    with_activity(|env, activity| activity.window_density(env)).filter(|d| *d > 0.)
++}
++
++/// PO 2640 Z-C: the activity shows Android's system pointer of this type (android.view.PointerIcon.TYPE_*).
++pub(crate) fn set_pointer_type(t: i32) {
++    with_activity(|env, activity| activity.set_pointer_type(env, t));
++}
++
++/// 2643: Save As can't prompt for a new path yet: the activity says so (a toast).
++pub(crate) fn save_as_unavailable() {
++    with_activity(|env, activity| activity.save_as_unavailable(env));
++}
++
 +/// ZED2 F3: the editor for a shared file closed: the activity ends the other app's grant.
 +pub fn release_external(path: &str) {
 +    with_activity(|env, activity| {
@@ -1423,10 +1534,10 @@ index 0000000..30b21dd
 +}
 diff --git a/crates/gpui_android/src/input.rs b/crates/gpui_android/src/input.rs
 new file mode 100644
-index 0000000..d68a1cc
+index 0000000..685d735
 --- /dev/null
 +++ b/crates/gpui_android/src/input.rs
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,512 @@
 +use std::{
 +    collections::{HashMap, hash_map::Entry},
 +    time::{Duration, Instant},
@@ -1543,6 +1654,16 @@ index 0000000..d68a1cc
 +                        position,
 +                        modifiers,
 +                        click_count: self.click_count_for_release(),
++                    }));
++                }
++                // PO 2640 Z-C: the pointer came in from (or left for) a shape Android drew: send Zed's again, and
++                // move so the next frame names it.
++                MotionAction::HoverEnter | MotionAction::HoverExit => {
++                    crate::pointer::mark_stale();
++                    events.push(PlatformInput::MouseMove(MouseMoveEvent {
++                        position,
++                        pressed_button: self.pressed,
++                        modifiers,
 +                    }));
 +                }
 +                MotionAction::Move | MotionAction::HoverMove => {
@@ -1931,10 +2052,10 @@ index 0000000..d68a1cc
 +}
 diff --git a/crates/gpui_android/src/insets.rs b/crates/gpui_android/src/insets.rs
 new file mode 100644
-index 0000000..743a24e
+index 0000000..99021ca
 --- /dev/null
 +++ b/crates/gpui_android/src/insets.rs
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,128 @@
 +//! The strips of the window that something else draws over: the status bar or a desktop window's caption at the top,
 +//! the navigation bar or the soft keyboard at the bottom. GPUI lays out in the rest; the scene is drawn from
 +//! `top` down and touch positions are moved up by `top`. Plain arithmetic, so it is tested on the host.
@@ -1973,15 +2094,61 @@ index 0000000..743a24e
 +        (device_height - insets.top - insets.bottom).max(1)
 +    }
 +
++    /// Lead 11-25 (PO phone, user build): nothing said which scale and size Zed laid out at. One info line per resize:
++    /// the scale, the surface, the logical size GPUI gets and the insets; numbers only, no content (F10).
++    pub(crate) fn geometry_line(self, scale_factor: f32, device_width: i32, device_height: i32) -> String {
++        let insets = self.clamped(device_height);
++        let height = insets.content_height(device_height);
++        format!(
++            "gpui_android: I_GEOM scale={scale_factor:.4} device={device_width}x{device_height} layout={:.1}x{:.1} insets={},{}",
++            device_width as f32 / scale_factor,
++            height as f32 / scale_factor,
++            insets.top,
++            insets.bottom
++        )
++    }
++
 +    /// A surface position (a touch, a mouse) in GPUI's logical window coordinates.
 +    pub(crate) fn logical_point(self, x: f32, y: f32, scale_factor: f32) -> (f32, f32) {
 +        (x / scale_factor, (y - self.top as f32) / scale_factor)
 +    }
 +}
 +
++/// Review R7 (2643): the window's density as Android has it now (WindowMetrics, read at the surface), else the
++/// configuration's (android-activity updates it only on ConfigChanged, so it can still be the last display's), else 1.
++pub(crate) fn scale_from(window_density: Option<f32>, config_dpi: Option<u32>) -> f32 {
++    match window_density {
++        Some(d) if d.is_finite() && d > 0. => d,
++        _ => config_dpi.map_or(1., |dpi| dpi as f32 / 160.),
++    }
++}
++
 +#[cfg(test)]
 +mod tests {
-+    use super::Insets;
++    use super::{scale_from, Insets};
++
++    #[test]
++    fn the_scale_is_the_windows_own_density_before_a_stale_configuration() {
++        // Unplugging the monitor: the window is the phone's (390 dpi) while the configuration still says 150.
++        assert_eq!(scale_from(Some(390. / 160.), Some(150)), 2.4375);
++        assert_eq!(scale_from(None, Some(150)), 0.9375);
++        assert_eq!(scale_from(Some(0.), Some(390)), 2.4375);
++        assert_eq!(scale_from(Some(f32::NAN), None), 1.);
++        assert_eq!(scale_from(None, None), 1.);
++    }
++
++    #[test]
++    fn the_geometry_line_says_the_scale_and_the_layout_size_at_the_po_phones_fractional_scales() {
++        // The PO phone (lead adb): 1080x2404 at 390 dpi, and Zed's desk window at 150 dpi (2375 x 1106 dp).
++        assert_eq!(
++            Insets::new(118, 63).geometry_line(390. / 160., 1080, 2404),
++            "gpui_android: I_GEOM scale=2.4375 device=1080x2404 layout=443.1x912.0 insets=118,63"
++        );
++        assert_eq!(
++            Insets::new(0, 0).geometry_line(150. / 160., 2227, 1037),
++            "gpui_android: I_GEOM scale=0.9375 device=2227x1037 layout=2375.5x1106.1 insets=0,0"
++        );
++    }
 +
 +    #[test]
 +    fn a_caption_moves_the_scene_down_and_shortens_the_layout() {
@@ -2047,10 +2214,10 @@ index 0000000..40bb1e2
 +}
 diff --git a/crates/gpui_android/src/platform.rs b/crates/gpui_android/src/platform.rs
 new file mode 100644
-index 0000000..b3ca3ec
+index 0000000..3b6a62b
 --- /dev/null
 +++ b/crates/gpui_android/src/platform.rs
-@@ -0,0 +1,819 @@
+@@ -0,0 +1,860 @@
 +use std::{
 +    borrow::Cow,
 +    cell::{Cell, RefCell},
@@ -2136,6 +2303,8 @@ index 0000000..b3ca3ec
 +    force_render: Cell<bool>,
 +    quitting: Cell<bool>,
 +    insets: Cell<Insets>,
++    /// PO 2640 Z-C: the pointer shape last sent to the activity.
++    pointer: RefCell<crate::pointer::Pointer>,
 +    /// The app's menus, drawn by the app itself (Android has no menu bar).
 +    menus: RefCell<Vec<OwnedMenu>>,
 +    keyboard_shown: Cell<bool>,
@@ -2176,6 +2345,7 @@ index 0000000..b3ca3ec
 +            force_render: Cell::new(true),
 +            quitting: Cell::new(false),
 +            insets: Cell::new(Insets::default()),
++            pointer: RefCell::new(crate::pointer::Pointer::default()),
 +            menus: RefCell::new(Vec::new()),
 +            keyboard_shown: Cell::new(false),
 +            paste_requested: Cell::new(false),
@@ -2183,10 +2353,8 @@ index 0000000..b3ca3ec
 +    }
 +
 +    fn scale_factor(&self) -> f32 {
-+        self.app
-+            .config()
-+            .density()
-+            .map_or(1., |dpi| dpi as f32 / 160.)
++        // Review R7: the window's own density first: the configuration lags a display change.
++        crate::insets::scale_from(crate::ime::window_density(), self.app.config().density())
 +    }
 +
 +    fn appearance(&self) -> WindowAppearance {
@@ -2214,6 +2382,10 @@ index 0000000..b3ca3ec
 +                let native_window = self.app.native_window();
 +                *self.native_window.borrow_mut() = native_window.clone();
 +                if let (Some(window), Some(native_window)) = (self.window(), native_window) {
++                    // Lead 11-25 (PO phone): a new surface (the window moved between the phone and the monitor) can come
++                    // before the configuration change. The scale is read again first (with no surface attached it is only
++                    // stored), so the attach's resize already lays out at the new display's scale.
++                    window.update_geometry(self.scale_factor());
 +                    window.attach_surface(native_window);
 +                }
 +                self.force_render.set(true);
@@ -2748,6 +2920,8 @@ index 0000000..b3ca3ec
 +        _suggested_name: Option<&str>,
 +    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
 +        let (tx, rx) = oneshot::channel();
++        // 2643: no path prompt on Android yet; say so instead of a silent no-op (Save As). Still answers None.
++        crate::ime::save_as_unavailable();
 +        tx.send(Ok(None)).ok();
 +        rx
 +    }
@@ -2812,7 +2986,41 @@ index 0000000..b3ca3ec
 +        ))
 +    }
 +
-+    fn set_cursor_style(&self, _style: CursorStyle) {}
++    fn set_cursor_style(&self, style: CursorStyle) {
++        use crate::pointer::Shape;
++        let shape = match style {
++            CursorStyle::Arrow => Shape::Arrow,
++            CursorStyle::IBeam => Shape::IBeam,
++            CursorStyle::IBeamCursorForVerticalLayout => Shape::IBeamVertical,
++            CursorStyle::Crosshair => Shape::Crosshair,
++            CursorStyle::ClosedHand => Shape::ClosedHand,
++            CursorStyle::OpenHand => Shape::OpenHand,
++            CursorStyle::PointingHand => Shape::PointingHand,
++            CursorStyle::ResizeLeft
++            | CursorStyle::ResizeRight
++            | CursorStyle::ResizeLeftRight
++            | CursorStyle::ResizeColumn => Shape::ResizeLeftRight,
++            CursorStyle::ResizeUp
++            | CursorStyle::ResizeDown
++            | CursorStyle::ResizeUpDown
++            | CursorStyle::ResizeRow => Shape::ResizeUpDown,
++            CursorStyle::ResizeUpLeftDownRight => Shape::ResizeUpLeftDownRight,
++            CursorStyle::ResizeUpRightDownLeft => Shape::ResizeUpRightDownLeft,
++            CursorStyle::OperationNotAllowed => Shape::NotAllowed,
++            CursorStyle::DragLink => Shape::DragLink,
++            CursorStyle::DragCopy => Shape::DragCopy,
++            CursorStyle::ContextualMenu => Shape::ContextMenu,
++            #[allow(unreachable_patterns)]
++            _ => Shape::Arrow,
++        };
++        let mut pointer = self.pointer.borrow_mut();
++        if crate::pointer::take_stale() {
++            pointer.invalidate();
++        }
++        if let Some(t) = pointer.set(shape) {
++            crate::ime::set_pointer_type(t);
++        }
++    }
 +
 +    fn should_auto_hide_scrollbars(&self) -> bool {
 +        true
@@ -2868,6 +3076,187 @@ index 0000000..b3ca3ec
 +
 +    fn name(&self) -> &str {
 +        "Android"
++    }
++}
+diff --git a/crates/gpui_android/src/pointer.rs b/crates/gpui_android/src/pointer.rs
+new file mode 100644
+index 0000000..27caa73
+--- /dev/null
++++ b/crates/gpui_android/src/pointer.rs
+@@ -0,0 +1,175 @@
++//! PO 2640 Z-C: the mouse pointer's shape. Android keeps whatever shape it last showed (a desk window's resize edge,
++//! another app's text cursor) until a view names one, and this platform never named one, so the shape stuck. Zed's
++//! cursor style is mapped to Android's system pointer types (android.view.PointerIcon.TYPE_*) and sent only when it
++//! changes; a hover enter or exit makes the next one go out again, since the shape may have changed outside Zed.
++//! Plain state, so the rules are tested on the host.
++#![cfg_attr(not(target_os = "android"), allow(dead_code))]
++
++/// Zed's cursor styles (gpui::CursorStyle), as this platform maps them.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Shape {
++    Arrow,
++    IBeam,
++    IBeamVertical,
++    Crosshair,
++    ClosedHand,
++    OpenHand,
++    PointingHand,
++    ResizeLeftRight,
++    ResizeUpDown,
++    ResizeUpLeftDownRight,
++    ResizeUpRightDownLeft,
++    NotAllowed,
++    DragLink,
++    DragCopy,
++    ContextMenu,
++}
++
++// android.view.PointerIcon.TYPE_*
++pub(crate) const TYPE_ARROW: i32 = 1000;
++pub(crate) const TYPE_CONTEXT_MENU: i32 = 1001;
++pub(crate) const TYPE_HAND: i32 = 1002;
++pub(crate) const TYPE_CROSSHAIR: i32 = 1007;
++pub(crate) const TYPE_TEXT: i32 = 1008;
++pub(crate) const TYPE_VERTICAL_TEXT: i32 = 1009;
++pub(crate) const TYPE_ALIAS: i32 = 1010;
++pub(crate) const TYPE_COPY: i32 = 1011;
++pub(crate) const TYPE_NO_DROP: i32 = 1012;
++pub(crate) const TYPE_HORIZONTAL_DOUBLE_ARROW: i32 = 1014;
++pub(crate) const TYPE_VERTICAL_DOUBLE_ARROW: i32 = 1015;
++pub(crate) const TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW: i32 = 1016;
++pub(crate) const TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW: i32 = 1017;
++pub(crate) const TYPE_GRAB: i32 = 1020;
++pub(crate) const TYPE_GRABBING: i32 = 1021;
++
++/// The Android pointer type for a shape.
++pub(crate) fn android_type(shape: Shape) -> i32 {
++    match shape {
++        Shape::Arrow => TYPE_ARROW,
++        Shape::IBeam => TYPE_TEXT,
++        Shape::IBeamVertical => TYPE_VERTICAL_TEXT,
++        Shape::Crosshair => TYPE_CROSSHAIR,
++        Shape::ClosedHand => TYPE_GRABBING,
++        Shape::OpenHand => TYPE_GRAB,
++        Shape::PointingHand => TYPE_HAND,
++        Shape::ResizeLeftRight => TYPE_HORIZONTAL_DOUBLE_ARROW,
++        Shape::ResizeUpDown => TYPE_VERTICAL_DOUBLE_ARROW,
++        Shape::ResizeUpLeftDownRight => TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW,
++        Shape::ResizeUpRightDownLeft => TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW,
++        Shape::NotAllowed => TYPE_NO_DROP,
++        Shape::DragLink => TYPE_ALIAS,
++        Shape::DragCopy => TYPE_COPY,
++        Shape::ContextMenu => TYPE_CONTEXT_MENU,
++    }
++}
++
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// Set by the input side on a hover enter or exit, taken by the platform before its next [Pointer::set].
++static STALE: AtomicBool = AtomicBool::new(false);
++
++/// The pointer entered or left the window (input side).
++pub(crate) fn mark_stale() {
++    STALE.store(true, Ordering::Relaxed);
++}
++
++/// True once after [mark_stale].
++pub(crate) fn take_stale() -> bool {
++    STALE.swap(false, Ordering::Relaxed)
++}
++
++/// What was last sent, so a shape goes out only when it changes or after the pointer entered or left the window.
++#[derive(Default)]
++pub(crate) struct Pointer {
++    sent: Option<i32>,
++}
++
++impl Pointer {
++    /// Zed asks for `shape`: the type to send now, or None when it is already the one shown.
++    pub(crate) fn set(&mut self, shape: Shape) -> Option<i32> {
++        let t = android_type(shape);
++        if self.sent == Some(t) {
++            return None;
++        }
++        self.sent = Some(t);
++        Some(t)
++    }
++
++    /// The pointer entered or left the window: the shape shown may have changed outside Zed.
++    pub(crate) fn invalidate(&mut self) {
++        self.sent = None;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_first_shape_is_sent() {
++        let mut p = Pointer::default();
++        assert_eq!(p.set(Shape::Arrow), Some(TYPE_ARROW));
++    }
++
++    #[test]
++    fn the_same_shape_is_not_sent_again() {
++        let mut p = Pointer::default();
++        p.set(Shape::IBeam);
++        assert_eq!(p.set(Shape::IBeam), None);
++    }
++
++    #[test]
++    fn a_changed_shape_is_sent() {
++        let mut p = Pointer::default();
++        p.set(Shape::ResizeLeftRight);
++        assert_eq!(
++            p.set(Shape::Arrow),
++            Some(TYPE_ARROW),
++            "the reported bug: resize stuck"
++        );
++    }
++
++    /// Z-C: back from a desk window's resize edge (a shape Android drew, not Zed), the same Zed shape goes out again.
++    #[test]
++    fn after_a_hover_enter_or_exit_the_same_shape_is_sent_again() {
++        let mut p = Pointer::default();
++        p.set(Shape::Arrow);
++        p.invalidate();
++        assert_eq!(p.set(Shape::Arrow), Some(TYPE_ARROW));
++    }
++
++    #[test]
++    fn a_hover_from_input_is_taken_once() {
++        assert!(!take_stale());
++        mark_stale();
++        assert!(take_stale());
++        assert!(!take_stale());
++    }
++
++    #[test]
++    fn every_shape_has_a_distinct_known_type() {
++        use Shape::*;
++        let all = [
++            Arrow,
++            IBeam,
++            IBeamVertical,
++            Crosshair,
++            ClosedHand,
++            OpenHand,
++            PointingHand,
++            ResizeLeftRight,
++            ResizeUpDown,
++            ResizeUpLeftDownRight,
++            ResizeUpRightDownLeft,
++            NotAllowed,
++            DragLink,
++            DragCopy,
++            ContextMenu,
++        ];
++        let mut types: Vec<i32> = all.iter().map(|s| android_type(*s)).collect();
++        assert!(types.iter().all(|t| (1000..=1021).contains(t)));
++        types.sort();
++        types.dedup();
++        assert_eq!(types.len(), all.len());
 +    }
 +}
 diff --git a/crates/gpui_android/src/route.rs b/crates/gpui_android/src/route.rs
@@ -2944,10 +3333,10 @@ index 0000000..85791f9
 +}
 diff --git a/crates/gpui_android/src/window.rs b/crates/gpui_android/src/window.rs
 new file mode 100644
-index 0000000..08ebfdf
+index 0000000..7e19134
 --- /dev/null
 +++ b/crates/gpui_android/src/window.rs
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,602 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    rc::Rc,
@@ -3185,6 +3574,10 @@ index 0000000..08ebfdf
 +    fn notify_resize(&self) {
 +        let (logical_size, scale_factor) = {
 +            let state = self.state.borrow();
++            log::info!(
++                "{}",
++                state.insets.geometry_line(state.scale_factor, state.device_size.width.0, state.device_size.height.0)
++            );
 +            (Self::logical_size(&state), state.scale_factor)
 +        };
 +        let callback = self.callbacks.borrow_mut().resize.take();

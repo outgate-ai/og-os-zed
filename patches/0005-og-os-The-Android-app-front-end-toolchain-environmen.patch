@@ -9,19 +9,25 @@ Back), the app manifest and launcher icon, the cross-compile environment for the
 and notices.py, which lists the licences of the crates linked into the library.
 ---
  og-os/docker/og-zed-env.sh                    |  11 +
- og-os/java/ai/outgate/zed/ExternalCopies.java | 156 ++++++
- og-os/java/ai/outgate/zed/ExternalFile.java   | 106 +++++
+ og-os/java/ai/outgate/zed/ExternalCopies.java | 156 +++++
+ og-os/java/ai/outgate/zed/ExternalFile.java   | 106 ++++
+ og-os/java/ai/outgate/zed/SoftInput.java      |  19 +
+ og-os/java/ai/outgate/zed/VisibleArea.java    |  22 +
  og-os/java/ai/outgate/zed/WriteBack.java      |  49 ++
- og-os/java/ai/outgate/zed/ZedActivity.java    | 447 ++++++++++++++++++
- og-os/tools/notices.py                        | 138 ++++++
+ og-os/java/ai/outgate/zed/ZedActivity.java    | 532 ++++++++++++++++++
+ og-os/tools/notices.py                        | 138 +++++
  og-os/zed-apk/AndroidManifest.xml             |  38 ++
  og-os/zed-apk/res/drawable/zed_icon.xml       |   8 +
  .../res/drawable/zed_icon_background.xml      |  19 +
  .../res/drawable/zed_icon_foreground.xml      |  14 +
- 10 files changed, 986 insertions(+)
+ og-os/zed-apk/res/values-de/strings.xml       |   4 +
+ og-os/zed-apk/res/values/strings.xml          |   5 +
+ 14 files changed, 1121 insertions(+)
  create mode 100644 og-os/docker/og-zed-env.sh
  create mode 100644 og-os/java/ai/outgate/zed/ExternalCopies.java
  create mode 100644 og-os/java/ai/outgate/zed/ExternalFile.java
+ create mode 100644 og-os/java/ai/outgate/zed/SoftInput.java
+ create mode 100644 og-os/java/ai/outgate/zed/VisibleArea.java
  create mode 100644 og-os/java/ai/outgate/zed/WriteBack.java
  create mode 100644 og-os/java/ai/outgate/zed/ZedActivity.java
  create mode 100644 og-os/tools/notices.py
@@ -29,6 +35,8 @@ and notices.py, which lists the licences of the crates linked into the library.
  create mode 100644 og-os/zed-apk/res/drawable/zed_icon.xml
  create mode 100644 og-os/zed-apk/res/drawable/zed_icon_background.xml
  create mode 100644 og-os/zed-apk/res/drawable/zed_icon_foreground.xml
+ create mode 100644 og-os/zed-apk/res/values-de/strings.xml
+ create mode 100644 og-os/zed-apk/res/values/strings.xml
 
 diff --git a/og-os/docker/og-zed-env.sh b/og-os/docker/og-zed-env.sh
 new file mode 100644
@@ -321,6 +329,59 @@ index 0000000..17110ef
 +        }
 +    }
 +}
+diff --git a/og-os/java/ai/outgate/zed/SoftInput.java b/og-os/java/ai/outgate/zed/SoftInput.java
+new file mode 100644
+index 0000000..3c1c0d6
+--- /dev/null
++++ b/og-os/java/ai/outgate/zed/SoftInput.java
+@@ -0,0 +1,19 @@
++package ai.outgate.zed;
++
++/**
++ * PO 2642 desk run (lead adb, 11-25): whether Zed asks for the soft keyboard. With a hardware keyboard attached and not
++ * hidden it never does: on the monitor every request showed and hid the IME again and moved the window's inset under
++ * an open menu. The keyboard and hardKeyboardHidden values are android.content.res.Configuration's.
++ */
++final class SoftInput {
++    private SoftInput() {
++    }
++
++    private static final int KEYBOARD_QWERTY = 2;
++    private static final int HARDKEYBOARDHIDDEN_NO = 1;
++
++    /** Review R10: {@code showWithHardKeyboard}: the user's "show on-screen keyboard with a physical keyboard" setting. */
++    static boolean wanted(int keyboard, int hardKeyboardHidden, boolean showWithHardKeyboard) {
++        return showWithHardKeyboard || !(keyboard == KEYBOARD_QWERTY && hardKeyboardHidden == HARDKEYBOARDHIDDEN_NO);
++    }
++}
+diff --git a/og-os/java/ai/outgate/zed/VisibleArea.java b/og-os/java/ai/outgate/zed/VisibleArea.java
+new file mode 100644
+index 0000000..924d6df
+--- /dev/null
++++ b/og-os/java/ai/outgate/zed/VisibleArea.java
+@@ -0,0 +1,22 @@
++package ai.outgate.zed;
++
++/**
++ * PO 2640 Z-A/Z-B: the rows of the window the native side must not lay out in. A desktop window can be dragged partly
++ * off the display; the system's insets only count what the bars and the keyboard cover, so menus and prompts snapped
++ * to the window's bottom edge ended off the screen. The part outside the display counts as covered too. Plain ints, so
++ * it is tested on the host.
++ */
++final class VisibleArea {
++    private VisibleArea() {}
++
++    /**
++     * {top, bottom}: the device pixels at the top and the bottom of the window that the native side doesn't lay out
++     * in. The insets (bars, caption, keyboard: on the display) plus the rows of the window above or below the display.
++     */
++    static int[] covered(int insetTop, int insetBottom, int windowTop, int windowBottom, int displayTop,
++            int displayBottom) {
++        int above = Math.max(0, displayTop - windowTop);
++        int below = Math.max(0, windowBottom - displayBottom);
++        return new int[] {Math.max(0, insetTop) + above, Math.max(0, insetBottom) + below};
++    }
++}
 diff --git a/og-os/java/ai/outgate/zed/WriteBack.java b/og-os/java/ai/outgate/zed/WriteBack.java
 new file mode 100644
 index 0000000..31bbd55
@@ -378,10 +439,10 @@ index 0000000..31bbd55
 +}
 diff --git a/og-os/java/ai/outgate/zed/ZedActivity.java b/og-os/java/ai/outgate/zed/ZedActivity.java
 new file mode 100644
-index 0000000..607d8eb
+index 0000000..e10af7a
 --- /dev/null
 +++ b/og-os/java/ai/outgate/zed/ZedActivity.java
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,532 @@
 +package ai.outgate.zed;
 +
 +import android.app.NativeActivity;
@@ -453,14 +514,60 @@ index 0000000..607d8eb
 +        getWindow().getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
 +            android.graphics.Insets covered =
 +                    insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-+            nativeInsets(covered.top, covered.bottom);
++            insetTop = covered.top;
++            insetBottom = covered.bottom;
++            sendCovered(true);
 +            return view.onApplyWindowInsets(insets);
 +        });
++    }
++
++    /** The last insets dispatched (main thread). */
++    private int insetTop, insetBottom;
++    /** What the native side was last told is covered, {top, bottom} (main thread). */
++    private int[] sentCovered;
++    /** How often a focused desktop window checks whether it was moved (a move dispatches nothing to the app). */
++    private static final long WATCH_BOUNDS_MS = 1_000L;
++
++    /**
++     * PO 2640 Z-A/Z-B: tells the native side which rows it can't lay out in: the insets plus the rows of a desktop
++     * window outside the display, so menus and prompts snap inside what is on the screen. `always` resends unchanged
++     * values (the insets dispatch, as before).
++     */
++    private void sendCovered(boolean always) {
++        android.graphics.Rect window = getWindowManager().getCurrentWindowMetrics().getBounds();
++        android.graphics.Rect display = getWindowManager().getMaximumWindowMetrics().getBounds();
++        int[] covered = VisibleArea.covered(insetTop, insetBottom, window.top, window.bottom, display.top,
++                display.bottom);
++        if (always || !java.util.Arrays.equals(covered, sentCovered)) {
++            sentCovered = covered;
++            nativeInsets(covered[0], covered[1]);
++        }
++    }
++
++    private final Runnable watchBounds = new Runnable() {
++        @Override
++        public void run() {
++            if (!hasWindowFocus() || !isInMultiWindowMode()) {
++                return;
++            }
++            sendCovered(false);
++            main.postDelayed(this, WATCH_BOUNDS_MS);
++        }
++    };
++
++    @Override
++    public void onWindowFocusChanged(boolean hasFocus) {
++        super.onWindowFocusChanged(hasFocus);
++        main.removeCallbacks(watchBounds);
++        if (hasFocus) {
++            main.post(watchBounds);
++        }
 +    }
 +
 +    @Override
 +    protected void onDestroy() {
 +        main.removeCallbacks(keepGrants);
++        main.removeCallbacks(watchBounds);
 +        // Re-check 2 S1/S2: Zed's process exits right after Destroy reaches the native side (in super.onDestroy), so
 +        // give pending write-backs and releases up to 2 s to finish first; anything left is recovered at next start.
 +        long until = System.currentTimeMillis() + 2_000L;
@@ -666,6 +773,22 @@ index 0000000..607d8eb
 +        }
 +    }
 +
++    /**
++     * Called from Rust (any thread), PO 2640 Z-C: the pointer shape Zed wants (android.view.PointerIcon.TYPE_*). Set
++     * on the decor view, so the native surface under it shows it; Rust sends it again after the pointer re-enters the
++     * window, since Android may have shown another shape outside it.
++     */
++    public void setPointerType(final int type) {
++        runOnUiThread(() -> getWindow().getDecorView().setPointerIcon(
++                android.view.PointerIcon.getSystemIcon(this, type)));
++    }
++
++    /** 2643: called from Rust (any thread) when Zed asks for a new path (Save As), which Android's Zed can't prompt
++     * for yet: says so (the string save_as_unavailable) instead of doing nothing. */
++    public void saveAsUnavailable() {
++        main.post(() -> android.widget.Toast.makeText(this, R.string.save_as_unavailable, android.widget.Toast.LENGTH_SHORT).show());
++    }
++
 +    /** Called from Rust when the editor for an external file closes: ends the other app's grant. */
 +    public void releaseExternal(final String path) {
 +        main.post(() -> {
@@ -733,6 +856,27 @@ index 0000000..607d8eb
 +        }
 +    }
 +
++    /**
++     * Review R10: Settings > System > Keyboard > "Show on-screen keyboard" (while a physical keyboard is active). The
++     * key by name: its Settings.Secure constant is not in the public SDK (re-review N1).
++     */
++    private boolean showImeWithHardKeyboard() {
++        return android.provider.Settings.Secure.getInt(getContentResolver(),
++                "show_ime_with_hard_keyboard", 0) != 0;
++    }
++
++    /**
++     * Called from Rust (any thread). Review R7 (2643): this window's density as Android has it now (WindowMetrics); the
++     * native configuration lags a display change (it is updated only on ConfigChanged). 0 when unknown.
++     */
++    public float windowDensity() {
++        try {
++            return getWindowManager().getCurrentWindowMetrics().getDensity();
++        } catch (RuntimeException e) {
++            return 0f;
++        }
++    }
++
 +    /** Called from Rust (any thread). */
 +    public void showKeyboard(final boolean show) {
 +        runOnUiThread(() -> {
@@ -740,7 +884,9 @@ index 0000000..607d8eb
 +            if (show) {
 +                imeView.requestFocus();
 +                imm.restartInput(imeView);
-+                imm.showSoftInput(imeView, 0);
++                // PO 2642 desk run: a hardware keyboard takes the input; the soft one isn't asked for.
++                android.content.res.Configuration config = getResources().getConfiguration();
++                if (SoftInput.wanted(config.keyboard, config.hardKeyboardHidden, showImeWithHardKeyboard())) imm.showSoftInput(imeView, 0);
 +            } else {
 +                imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
 +            }
@@ -1076,3 +1222,24 @@ index 0000000..683cbb1
 +            android:pathData="M7 8h9M10 12h4M7 16h4M15 15v2.5" />
 +    </group>
 +</vector>
+diff --git a/og-os/zed-apk/res/values-de/strings.xml b/og-os/zed-apk/res/values-de/strings.xml
+new file mode 100644
+index 0000000..0c60e91
+--- /dev/null
++++ b/og-os/zed-apk/res/values-de/strings.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="save_as_unavailable">Speichern unter ist noch nicht verfügbar</string>
++</resources>
+diff --git a/og-os/zed-apk/res/values/strings.xml b/og-os/zed-apk/res/values/strings.xml
+new file mode 100644
+index 0000000..b40167f
+--- /dev/null
++++ b/og-os/zed-apk/res/values/strings.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 2643: Save As can't prompt for a new path on Android yet. -->
++<resources>
++    <string name="save_as_unavailable">Save As isn\'t available yet</string>
++</resources>
